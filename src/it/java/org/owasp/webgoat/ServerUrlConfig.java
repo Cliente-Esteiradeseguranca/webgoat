@@ -1,6 +1,7 @@
 /*
  * SPDX-FileCopyrightText: Copyright © 2025 WebGoat authors
  * SPDX-License-Identifier: GPL-2.0-or-later
+ * Teste de scan SCA
  */
 package org.owasp.webgoat;
 

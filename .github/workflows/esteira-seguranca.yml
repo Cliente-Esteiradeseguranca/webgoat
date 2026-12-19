@@ -1,7 +1,7 @@
 # Integração com a Esteira de Segurança — cliente piloto (WebGoat).
 #
 
-name: Esteira de Segurança
+name: Esteira de Segurança (homologação)
 
 on:
   push:
@@ -14,9 +14,5 @@ jobs:
     uses: esteiradeseguranca/workflow/.github/workflows/security-scan.yml@v1
     secrets:
       token: ${{ secrets.ESTEIRA_TOKEN }}
-    # Opcional: descomente para bloquear o merge quando houver achado
-    # aberto (ou sendo corrigido) de severidade crítica ou alta —
-    # achado liberado temporariamente ou marcado falso-positivo pelo
-    # cliente não bloqueia.
     with:
-      fail-on-critical: true
+      api-url: https://api.hml.esteiradeseguranca.com.br

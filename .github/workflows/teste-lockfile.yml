@@ -1,0 +1,23 @@
+name: Teste lockfile do build
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lockfiles
+          path: |
+            **/package-lock.json
+            !**/node_modules/**
+  scan:
+    needs: build
+    if: ${{ !cancelled() }}
+    uses: esteiradeseguranca/workflow/.github/workflows/security-scan.yml@lockfiles-do-build
+    secrets:
+      token: ${{ secrets.ESTEIRA_TOKEN }}
+    with:
+      lockfiles-artifact: lockfiles

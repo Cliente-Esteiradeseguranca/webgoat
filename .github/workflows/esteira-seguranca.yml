@@ -16,4 +16,3 @@ jobs:
       token: ${{ secrets.ESTEIRA_TOKEN }}
     with:
       fail-on-critical: true
-      api-url: https://api.hml.esteiradeseguranca.com.br

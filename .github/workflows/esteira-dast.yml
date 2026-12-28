@@ -1,0 +1,112 @@
+# Workflow de DAST (OWASP ZAP) da Esteira de Segurança.
+#
+# Segundo workflow, SEPARADO do `esteira-seguranca.yml`: o ZAP roda no seu
+# runner, contra a sua aplicação já publicada num ambiente de TESTE (nunca
+# produção). Salve este arquivo como `.github/workflows/esteira-dast.yml` no
+# repositório que você quer testar.
+#
+# Pré-requisitos:
+#   1. DAST contratado, com o endpoint ou o Swagger/OpenAPI (e, se houver, a
+#      credencial de teste) cadastrado na aba "DAST" da área do cliente. Sem
+#      isso o ZAP não roda, e o passo "Verificar se é hora de rodar" diz o
+#      motivo.
+#   2. O MESMO secret `ESTEIRA_TOKEN` do `esteira-seguranca.yml` (Settings →
+#      Secrets and variables → Actions).
+#   3. A aplicação sob teste publicada e alcançável pela internet: o runner do
+#      GitHub não enxerga a sua rede interna.
+
+name: Esteira de Segurança — DAST
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+env:
+  ESTEIRA_API_URL: https://api.esteiradeseguranca.com.br
+
+jobs:
+  dast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verificar se é hora de rodar o DAST
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          RESPONSE=$(curl -sS -f \
+            -H "Authorization: Bearer ${{ secrets.ESTEIRA_TOKEN }}" \
+            -G --data-urlencode "repository=${{ github.repository }}" \
+            "$ESTEIRA_API_URL/v1/dast/should-run")
+          echo "Resposta: $RESPONSE"
+          SHOULD_RUN=$(echo "$RESPONSE" | jq -r '.should_run')
+          REASON=$(echo "$RESPONSE" | jq -r '.reason')
+          echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
+          echo "::notice::$REASON"
+
+      - name: Buscar endpoint, Swagger e credencial de teste
+        id: targets
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RESPONSE=$(curl -sS -f \
+            -H "Authorization: Bearer ${{ secrets.ESTEIRA_TOKEN }}" \
+            -G --data-urlencode "repository=${{ github.repository }}" \
+            "$ESTEIRA_API_URL/v1/dast/targets")
+
+          # Usa o primeiro endpoint cadastrado; sem nenhum, o endereço do
+          # Swagger/OpenAPI.
+          TARGET_URL=$(echo "$RESPONSE" | jq -r '.targets[0].url // empty')
+          if [ -z "$TARGET_URL" ]; then
+            TARGET_URL=$(echo "$RESPONSE" | jq -r '.swagger_url // empty')
+          fi
+          if [ -z "$TARGET_URL" ]; then
+            echo "::error::Nenhum endpoint nem Swagger/OpenAPI cadastrado — não deveria ter chegado até aqui."
+            exit 1
+          fi
+          echo "target_url=$TARGET_URL" >> "$GITHUB_OUTPUT"
+
+          # A credencial (se cadastrada) fica só em variável de ambiente,
+          # mascarada no log.
+          AUTH_USERNAME=$(echo "$RESPONSE" | jq -r '.auth_username // empty')
+          AUTH_PASSWORD=$(echo "$RESPONSE" | jq -r '.auth_password // empty')
+          AUTH_TOKEN=$(echo "$RESPONSE" | jq -r '.auth_token // empty')
+          [ -n "$AUTH_PASSWORD" ] && echo "::add-mask::$AUTH_PASSWORD"
+          [ -n "$AUTH_TOKEN" ] && echo "::add-mask::$AUTH_TOKEN"
+          {
+            echo "ZAP_AUTH_USERNAME=$AUTH_USERNAME"
+            echo "ZAP_AUTH_PASSWORD=$AUTH_PASSWORD"
+            echo "ZAP_AUTH_TOKEN=$AUTH_TOKEN"
+          } >> "$GITHUB_ENV"
+
+      # Modo "baseline": passivo e rápido, sem ataque de força bruta, para
+      # rodar a cada push ou pull request.
+      - name: Rodar OWASP ZAP (baseline scan)
+        if: steps.gate.outputs.should_run == 'true'
+        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
+        with:
+          target: ${{ steps.targets.outputs.target_url }}
+          cmd_options: "-J zap-report.json"
+          fail_action: false
+          # O relatório zap-report.json é enviado no passo abaixo.
+
+      - name: Enviar resultado para a Esteira de Segurança
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          jq -n \
+            --arg repo "${{ github.repository }}" \
+            --arg run_url "$RUN_URL" \
+            --slurpfile report zap-report.json \
+            '{repository: $repo, report: $report[0], run_url: $run_url}' > dast-results.json
+
+          curl -sS -f -X POST \
+            -H "Authorization: Bearer ${{ secrets.ESTEIRA_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            --data @dast-results.json \
+            "$ESTEIRA_API_URL/v1/dast/results"

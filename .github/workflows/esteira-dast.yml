@@ -89,9 +89,12 @@ jobs:
         uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
         with:
           target: ${{ steps.targets.outputs.target_url }}
-          cmd_options: "-J zap-report.json"
           fail_action: false
-          # O relatório zap-report.json é enviado no passo abaixo.
+          # A action grava report_json.json (e .md e .html) e anexa os três à
+          # execução. Não troque o nome com -J: ela deixa de achar o relatório.
+          # Sem issue no repositório: os achados ficam na área do cliente, e
+          # abrir issue exigiria permissão de escrita.
+          allow_issue_writing: false
 
       - name: Enviar resultado para a Esteira de Segurança
         if: steps.gate.outputs.should_run == 'true'
@@ -102,7 +105,7 @@ jobs:
           jq -n \
             --arg repo "${{ github.repository }}" \
             --arg run_url "$RUN_URL" \
-            --slurpfile report zap-report.json \
+            --slurpfile report report_json.json \
             '{repository: $repo, report: $report[0], run_url: $run_url}' > dast-results.json
 
           curl -sS -f -X POST \

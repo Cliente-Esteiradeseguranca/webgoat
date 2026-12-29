@@ -5,6 +5,16 @@
 # produção). Salve este arquivo como `.github/workflows/esteira-dast.yml` no
 # repositório que você quer testar.
 #
+# O que ele faz depende do "Modo de scan" escolhido na aba "DAST":
+#   - passivo (padrão): não envia ataques. Navega pelos endpoints cadastrados
+#     sem preencher formulários e, do Swagger/OpenAPI, chama só as rotas GET.
+#   - ativo: envia ataques de verdade (SQL injection, XSS e outros), envia
+#     formulários e chama também POST, PUT, PATCH e DELETE. PODE ALTERAR OU
+#     APAGAR DADOS do ambiente testado.
+# Alerta que se repete pelo site (um cabeçalho de segurança ausente, por exemplo)
+# vira um apontamento só, com a lista das URLs a corrigir. O relatório anexado à
+# execução não leva as requisições nem as respostas da sua aplicação.
+#
 # Pré-requisitos:
 #   1. DAST contratado, com o endpoint ou o Swagger/OpenAPI (e, se houver, a
 #      credencial de teste) cadastrado na aba "DAST" da área do cliente. Sem
@@ -46,55 +56,313 @@ jobs:
           echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
           echo "::notice::$REASON"
 
-      - name: Buscar endpoint, Swagger e credencial de teste
-        id: targets
+      - name: Buscar o modo de scan, os endpoints, o Swagger e a credencial de teste
         if: steps.gate.outputs.should_run == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          RESPONSE=$(curl -sS -f \
+          umask 077
+          # A resposta traz a credencial: vai para um arquivo fora do repositório, apagado no passo seguinte.
+          curl -sS -f \
             -H "Authorization: Bearer ${{ secrets.ESTEIRA_TOKEN }}" \
             -G --data-urlencode "repository=${{ github.repository }}" \
-            "$ESTEIRA_API_URL/v1/dast/targets")
+            -o "$RUNNER_TEMP/dast-targets.json" \
+            "$ESTEIRA_API_URL/v1/dast/targets"
 
-          # Usa o primeiro endpoint cadastrado; sem nenhum, o endereço do
-          # Swagger/OpenAPI.
-          TARGET_URL=$(echo "$RESPONSE" | jq -r '.targets[0].url // empty')
-          if [ -z "$TARGET_URL" ]; then
-            TARGET_URL=$(echo "$RESPONSE" | jq -r '.swagger_url // empty')
-          fi
-          if [ -z "$TARGET_URL" ]; then
-            echo "::error::Nenhum endpoint nem Swagger/OpenAPI cadastrado — não deveria ter chegado até aqui."
-            exit 1
-          fi
-          echo "target_url=$TARGET_URL" >> "$GITHUB_OUTPUT"
-
-          # A credencial (se cadastrada) fica só em variável de ambiente,
-          # mascarada no log.
-          AUTH_USERNAME=$(echo "$RESPONSE" | jq -r '.auth_username // empty')
-          AUTH_PASSWORD=$(echo "$RESPONSE" | jq -r '.auth_password // empty')
-          AUTH_TOKEN=$(echo "$RESPONSE" | jq -r '.auth_token // empty')
-          [ -n "$AUTH_PASSWORD" ] && echo "::add-mask::$AUTH_PASSWORD"
-          [ -n "$AUTH_TOKEN" ] && echo "::add-mask::$AUTH_TOKEN"
-          {
-            echo "ZAP_AUTH_USERNAME=$AUTH_USERNAME"
-            echo "ZAP_AUTH_PASSWORD=$AUTH_PASSWORD"
-            echo "ZAP_AUTH_TOKEN=$AUTH_TOKEN"
-          } >> "$GITHUB_ENV"
-
-      # Modo "baseline": passivo e rápido, sem ataque de força bruta, para
-      # rodar a cada push ou pull request.
-      - name: Rodar OWASP ZAP (baseline scan)
+      # Um único scan cobre todos os endpoints e o Swagger, e gera um relatório só
+      # (Automation Framework do ZAP). A credencial vai no cabeçalho Authorization,
+      # só para os endereços testados: token como Bearer, ou usuário e senha como
+      # Basic. Login por formulário não é suportado.
+      - name: Rodar o OWASP ZAP
+        id: zap
         if: steps.gate.outputs.should_run == 'true'
-        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
+        timeout-minutes: 120
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from urllib.parse import urljoin, urlsplit
+
+          IMAGE = "ghcr.io/zaproxy/zaproxy:stable"
+          METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+          # Com credencial, sair da sessão derrubaria o resto do teste.
+          LOGOUT = r"(?i).*/(logout|log-out|signout|sign-out|sair)(?:[/?#].*)?"
+          # Sem limite de URLs por alerta: o padrão do ZAP lista 5, sorteadas a cada execução. O relatório detalhado é o que
+          # diz quais alertas se repetem pelo site; o modelo dele é ajustado para sair sem requisições nem respostas.
+          START = """
+          if unzip -q /zap/plugin/reports-*.zap 'reports/*' -d /tmp/modelos; then
+            sed -i 's/th:if="${instance.message}"/th:if="${false}"/' /tmp/modelos/reports/traditional-json-plus/report.json
+            set -- -config reports.templateDir=/tmp/modelos/reports
+          fi
+          exec zap.sh -cmd -config alert.systemicLimit=0 "$@" -autorun /zap/wrk/plan.yaml
+          """
+          HTTP_MESSAGES = ("request-header", "request-body", "response-header", "response-body", "sequences")
+
+
+          def fail(message):
+              print(f"::error::{message}", flush=True)
+              sys.exit(1)
+
+
+          def run(command, **kwargs):
+              return subprocess.run(command, capture_output=True, text=True, **kwargs)
+
+
+          def origin(url):
+              parts = urlsplit(url)
+              default = {"http": ":80", "https": ":443"}.get(parts.scheme, "")
+              host = parts.netloc.rsplit("@", 1)[-1].lower().removesuffix(default)
+              return f"{parts.scheme}://{host}"
+
+
+          def auth_header(data):
+              token = (data.get("auth_token") or "").strip()
+              user, password = data.get("auth_username"), data.get("auth_password")
+              if token:
+                  value = token if token.lower().startswith(("bearer ", "basic ")) else f"Bearer {token}"
+              elif user and password:
+                  value = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+              else:
+                  return None
+              if "\n" in value or "\r" in value:
+                  fail("A credencial de teste tem quebra de linha: cadastre de novo na aba DAST.")
+              for secret in (password, value.split(" ", 1)[-1]):
+                  if secret:
+                      print(f"::add-mask::{secret}", flush=True)
+              return value
+
+
+          def load_spec(data):
+              text, url = data.get("swagger_content"), data.get("swagger_url")
+              if not text and url:
+                  download = run(["curl", "-sS", "-f", "-L", "--max-time", "60", url])
+                  if download.returncode != 0:
+                      fail(f"Não consegui baixar o Swagger/OpenAPI em {url} ({download.stderr.strip()}). O link precisa "
+                           "ser público; se não for, envie o arquivo na aba DAST.")
+                  text = download.stdout
+              if not text:
+                  return None
+              try:
+                  spec = json.loads(text)
+              except ValueError:
+                  converted = run(["yq", "-o=json", "."], input=text)
+                  if converted.returncode != 0:
+                      fail(f"O Swagger/OpenAPI não é um JSON nem um YAML válido: {converted.stderr.strip()}")
+                  spec = json.loads(converted.stdout)
+              if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+                  fail("O Swagger/OpenAPI cadastrado não tem a lista de rotas (paths).")
+              return spec
+
+
+          def without_servers(node):
+              """Um `servers` em rota ou operação mandaria a requisição para outro endereço."""
+              if isinstance(node, dict):
+                  return {k: without_servers(v) for k, v in node.items() if not (k == "servers" and isinstance(v, list))}
+              if isinstance(node, list):
+                  return [without_servers(v) for v in node]
+              return node
+
+
+          def api_base(spec, endpoints, swagger_url):
+              """Endereço onde as rotas do Swagger são chamadas: nunca um que não tenha sido cadastrado, se há endpoint."""
+              if "swagger" in spec:
+                  declared = spec.get("basePath") or "/"
+                  if spec.get("host"):
+                      declared = f"{(spec.get('schemes') or ['https'])[0]}://{spec['host']}{declared}"
+              else:
+                  server = (spec.get("servers") or [{}])[0]
+                  declared = server.get("url") or "/"
+                  for name, variable in (server.get("variables") or {}).items():
+                      declared = declared.replace("{" + name + "}", str(variable.get("default", "")))
+              absolute = declared.startswith(("http://", "https://"))
+              if endpoints:
+                  if absolute and origin(declared) in {origin(u) for u in endpoints}:
+                      return declared
+                  if absolute:
+                      print(f"::notice::O Swagger aponta para {origin(declared)}, que não está entre os endpoints "
+                            f"cadastrados: as rotas são testadas em {origin(endpoints[0])}.")
+                  return origin(endpoints[0]) + "/" + urlsplit(declared).path.lstrip("/")
+              if absolute:
+                  return declared
+              if swagger_url:
+                  return urljoin(swagger_url, declared)
+              fail("O Swagger/OpenAPI enviado não informa o endereço da API: cadastre um endpoint na aba DAST.")
+
+
+          def prepare_spec(spec, active, authenticated, endpoints, swagger_url):
+              paths = {}
+              for path, item in without_servers(spec["paths"]).items():
+                  if not isinstance(item, dict) or (authenticated and re.fullmatch(LOGOUT, path)):
+                      continue
+                  if not active:  # passivo: só GET
+                      item = {k: v for k, v in item.items() if k in ("get", "parameters")}
+                  if any(method in item for method in METHODS) or "$ref" in item:
+                      paths[path] = item
+              if not paths:
+                  print("::warning::O Swagger/OpenAPI não tem rota para testar neste modo.")
+                  return None, None
+              base = api_base(spec, endpoints, swagger_url)
+              spec = {k: v for k, v in spec.items() if k not in ("paths", "webhooks", "servers")}
+              spec["paths"] = paths
+              if "swagger" in spec:
+                  parts = urlsplit(base)
+                  spec.update(schemes=[parts.scheme], host=parts.netloc, basePath=parts.path or "/")
+              else:
+                  spec["servers"] = [{"url": base}]
+              return spec, base
+
+
+          def report_job(template, name):
+              return {"type": "report", "parameters": {"template": template, "reportDir": "/zap/wrk", "reportFile": name}}
+
+
+          def build_plan(active, urls, endpoints, header, has_spec):
+              context = {
+                  "name": "alvo",
+                  "urls": urls,
+                  "includePaths": [re.escape(url.rstrip("/")) + r"(?:[/?#].*)?" for url in urls],
+              }
+              jobs = [{"type": "passiveScan-config", "parameters": {"scanOnlyInScope": True}}]
+              if header:
+                  context["excludePaths"] = [LOGOUT]
+                  hosts = "|".join(sorted({re.escape(origin(url)) for url in urls}))
+                  jobs.append({"type": "replacer", "rules": [{
+                      "description": "credencial de teste",
+                      "url": rf"(?:{hosts})(?::(?:80|443))?(?:[/?#].*)?",
+                      "matchType": "req_header",
+                      "matchString": "Authorization",
+                      "replacementString": header,
+                  }]})
+              if has_spec:
+                  jobs.append({"type": "openapi", "parameters": {"apiFile": "/zap/wrk/openapi.json", "context": "alvo"}})
+              if endpoints:  # o spider parte de todos os endereços do contexto; 5 minutos por endpoint, no máximo 30
+                  jobs.append({"type": "spider", "parameters": {
+                      "context": "alvo", "maxDuration": min(5 * len(endpoints), 30), "logoutAvoidance": bool(header),
+                      "processForm": active, "postForm": active,
+                  }})
+              jobs.append({"type": "passiveScan-wait", "parameters": {"maxDuration": 10}})
+              if active:
+                  jobs.append({"type": "activeScan", "parameters": {"context": "alvo"}})
+              jobs.append(report_job("traditional-json-plus", "report_json"))
+              jobs.append(report_job("traditional-html", "report_html"))
+              return {"env": {"contexts": [context], "parameters": {"failOnError": True, "progressToStdout": True}}, "jobs": jobs}
+
+
+          def check_reachable(urls, header):
+              """Testar só parte do que foi cadastrado marcaria o resto como corrigido."""
+              for url in urls:
+                  command = ["curl", "-sS", "-o", os.devnull, "-w", "%{http_code}", "--max-time", "30"]
+                  extra = {}
+                  if header:
+                      command += ["-H", "@-"]
+                      extra["input"] = f"Authorization: {header}\n"
+                  answer = run(command + [url], **extra)
+                  if answer.returncode != 0:
+                      fail(f"{url} não respondeu ({answer.stderr.strip()}). Nada foi testado nem enviado.")
+                  if header and answer.stdout.strip() == "401":
+                      print(f"::warning::{url} respondeu 401 com a credencial de teste: confira se ela ainda vale.")
+
+
+          def run_zap(work, header):
+              command = ["docker", "run", "--rm", "--network=host", "-v", f"{work}:/zap/wrk:rw", IMAGE, "sh", "-c", START]
+              # O ZAP escreve no log os parâmetros do plano, inclusive a credencial: censurada aqui.
+              with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as zap:
+                  for line in zap.stdout:
+                      print(line.replace(header, "***") if header else line, end="", flush=True)
+              return zap.returncode
+
+
+          def clean(node, secrets):
+              """Tira requisições, respostas e a credencial de teste (a aplicação pode devolvê-la numa evidência)."""
+              if isinstance(node, dict):
+                  return {k: clean(v, secrets) for k, v in node.items() if k not in HTTP_MESSAGES}
+              if isinstance(node, list):
+                  return [clean(v, secrets) for v in node]
+              if isinstance(node, str):
+                  for secret in secrets:
+                      node = node.replace(secret, "***")
+              return node
+
+
+          def publish_reports(work, header):
+              """Grava no repositório as cópias que são anexadas à execução e enviadas."""
+              secrets = [s for s in (header, header.split(" ", 1)[-1]) if len(s) >= 8] if header else []
+              with open(os.path.join(work, "report_json.json"), encoding="utf-8", errors="replace") as handle:
+                  report = json.load(handle)
+              with open("report_json.json", "w", encoding="utf-8") as handle:
+                  json.dump(clean(report, secrets), handle)
+              html = os.path.join(work, "report_html.html")
+              if os.path.exists(html):
+                  with open(html, encoding="utf-8", errors="replace") as handle:
+                      text = handle.read()
+                  with open("report_html.html", "w", encoding="utf-8") as handle:
+                      handle.write(clean(text, secrets))
+
+
+          def main():
+              targets_file = os.path.join(os.environ["RUNNER_TEMP"], "dast-targets.json")
+              with open(targets_file, encoding="utf-8") as handle:
+                  data = json.load(handle)
+              os.remove(targets_file)
+
+              active = data.get("scan_mode") == "ativo"
+              mode = "ativo" if active else "passivo"
+              header = auth_header(data)
+              endpoints = list(dict.fromkeys(t["url"] for t in data.get("targets") or []))
+              spec = load_spec(data)
+              base = None
+              if spec is not None:
+                  spec, base = prepare_spec(spec, active, bool(header), endpoints, data.get("swagger_url"))
+              if not endpoints and spec is None:
+                  fail("Nada para testar: cadastre um endpoint, ou um Swagger/OpenAPI com rotas (no modo passivo, rotas GET).")
+              urls = list(dict.fromkeys(endpoints + ([base] if spec is not None else [])))
+
+              if active:
+                  print("::warning::Scan ATIVO: o ZAP vai atacar o ambiente testado e pode alterar ou apagar dados.")
+              print(f"::notice::Scan {mode}, {len(endpoints)} endpoint(s), "
+                    f"{len(spec['paths']) if spec else 0} rota(s) do Swagger, "
+                    f"{'com' if header else 'sem'} credencial de teste.", flush=True)
+              check_reachable(urls, header)
+
+              work = tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"])
+              os.chmod(work, 0o777)  # o container do ZAP roda com outro usuário
+              files = {"plan.yaml": build_plan(active, urls, endpoints, header, spec is not None)}
+              if spec is not None:
+                  files["openapi.json"] = spec
+              for name, content in files.items():
+                  path = os.path.join(work, name)
+                  with open(path, "w", encoding="utf-8") as handle:
+                      json.dump(content, handle, default=str)  # JSON também é YAML
+                  os.chmod(path, 0o644)
+
+              code = run_zap(work, header)
+              os.remove(os.path.join(work, "plan.yaml"))  # tinha a credencial
+              report = os.path.join(work, "report_json.json")
+              if code not in (0, 2) or not os.path.exists(report):  # 2 = terminou com avisos
+                  fail(f"O ZAP não terminou o teste (código de saída {code}; veja o log acima). Nada foi enviado, para não "
+                       "marcar como corrigido o que não foi testado.")
+              publish_reports(work, header)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  handle.write(f"scan_mode={mode}\n")
+
+
+          main()
+          PYTHON
+
+      - name: Anexar o relatório do ZAP à execução
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          target: ${{ steps.targets.outputs.target_url }}
-          fail_action: false
-          # A action grava report_json.json (e .md e .html) e anexa os três à
-          # execução. Não troque o nome com -J: ela deixa de achar o relatório.
-          # Sem issue no repositório: os achados ficam na área do cliente, e
-          # abrir issue exigiria permissão de escrita.
-          allow_issue_writing: false
+          name: zap_scan
+          path: |
+            report_json.json
+            report_html.html
 
       - name: Enviar resultado para a Esteira de Segurança
         if: steps.gate.outputs.should_run == 'true'
@@ -105,8 +373,9 @@ jobs:
           jq -n \
             --arg repo "${{ github.repository }}" \
             --arg run_url "$RUN_URL" \
+            --arg scan_mode "${{ steps.zap.outputs.scan_mode }}" \
             --slurpfile report report_json.json \
-            '{repository: $repo, report: $report[0], run_url: $run_url}' > dast-results.json
+            '{repository: $repo, report: $report[0], run_url: $run_url, scan_mode: $scan_mode}' > dast-results.json
 
           curl -sS -f -X POST \
             -H "Authorization: Bearer ${{ secrets.ESTEIRA_TOKEN }}" \

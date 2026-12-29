@@ -7,7 +7,8 @@
 #
 # O que ele faz depende do "Modo de scan" escolhido na aba "DAST":
 #   - passivo (padrão): não envia ataques. Navega pelos endpoints cadastrados
-#     sem preencher formulários e, do Swagger/OpenAPI, chama só as rotas GET.
+#     sem preencher formulários (no navegador, clica só em links) e, do
+#     Swagger/OpenAPI, chama só as rotas GET.
 #   - ativo: envia ataques de verdade (SQL injection, XSS e outros), envia
 #     formulários e chama também POST, PUT, PATCH e DELETE. PODE ALTERAR OU
 #     APAGAR DADOS do ambiente testado.
@@ -89,7 +90,9 @@ jobs:
           import tempfile
           from urllib.parse import urljoin, urlsplit
 
-          IMAGE = "ghcr.io/zaproxy/zaproxy:stable"
+          # Versão fixada por digest: a imagem :stable muda sozinha, e os achados mudariam junto.
+          IMAGE = ("ghcr.io/zaproxy/zaproxy:2.17.1"
+                   "@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c")
           METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
           # Com credencial, sair da sessão derrubaria o resto do teste.
           LOGOUT = r"(?i).*/(logout|log-out|signout|sign-out|sair)(?:[/?#].*)?"
@@ -242,10 +245,19 @@ jobs:
               if has_spec:
                   jobs.append({"type": "openapi", "parameters": {"apiFile": "/zap/wrk/openapi.json", "context": "alvo"}})
               if endpoints:  # o spider parte de todos os endereços do contexto; 5 minutos por endpoint, no máximo 30
+                  minutes = min(5 * len(endpoints), 30)
                   jobs.append({"type": "spider", "parameters": {
-                      "context": "alvo", "maxDuration": min(5 * len(endpoints), 30), "logoutAvoidance": bool(header),
+                      "context": "alvo", "maxDuration": minutes, "logoutAvoidance": bool(header),
                       "processForm": active, "postForm": active,
                   }})
+                  # O spider só lê o HTML. Em React, Angular ou Vue as chamadas à API saem do JavaScript: para vê-las, um
+                  # segundo rastreador abre a aplicação num navegador. No passivo é o AJAX Spider, que aqui clica só em
+                  # links e não preenche campos. No ativo é o Client Spider, que preenche e envia os formulários.
+                  browser = {"context": "alvo", "maxDuration": min(10 * len(endpoints), 30), "numberOfBrowsers": 2,
+                             "logoutAvoidance": bool(header)}
+                  if not active:
+                      browser.update(randomInputs=False, clickDefaultElems=False, elements=["a"])
+                  jobs.append({"type": "spiderClient" if active else "spiderAjax", "parameters": browser})
               jobs.append({"type": "passiveScan-wait", "parameters": {"maxDuration": 10}})
               if active:
                   jobs.append({"type": "activeScan", "parameters": {"context": "alvo"}})
@@ -270,7 +282,9 @@ jobs:
 
 
           def run_zap(work, header):
-              command = ["docker", "run", "--rm", "--network=host", "-v", f"{work}:/zap/wrk:rw", IMAGE, "sh", "-c", START]
+              # --shm-size: o padrão do Docker (64 MB) não basta para os navegadores dos rastreadores.
+              command = ["docker", "run", "--rm", "--network=host", "--shm-size=2g", "-v", f"{work}:/zap/wrk:rw", IMAGE,
+                         "sh", "-c", START]
               # O ZAP escreve no log os parâmetros do plano, inclusive a credencial: censurada aqui.
               with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as zap:
                   for line in zap.stdout:
